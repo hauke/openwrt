@@ -1,0 +1,928 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hauke Mehrtens <hauke@hauke-m.de>
+Date: Tue, 29 Dec 2026 16:52:44 +0100
+Subject: [PATCH] wifi: mt76: mt7915: add spectral capture support for MT7981
+
+The WM firmware of MT7981 can record a short snapshot of raw receive
+samples into 64 KiB of MCU SRAM. Use the EXT command 0x56 to start such a
+capture and give the samples to userspace, to be able to look at the
+spectrum around the current channel.
+
+The interface follows the spectral scan of ath9k. The debugfs file
+spectral_scan_ctl selects the mode (disable, background, manual or
+chanscan) and triggers a capture, the samples are read from the relay file
+spectral_scan0 as TLV records. Neither the hardware nor the firmware does
+an FFT, so the records contain I/Q samples and use their own type.
+Userspace has to do the FFT.
+
+The firmware blocks the reception of frames for about 500 us for each
+capture. Refuse a capture on an operating channel which needs radar
+detection.
+
+The firmware interface was found by reverse engineering, the sample rates
+were measured with received frames.
+
+Tested on an OpenWrt One on both bands with channel widths from 20 to
+160 MHz. An earlier version was also tested during a scan and with a client
+connected.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Hauke Mehrtens <hauke@hauke-m.de>
+---
+ mt76_connac_mcu.h |   1 +
+ mt7915/Kconfig    |  16 ++
+ mt7915/Makefile   |   1 +
+ mt7915/debugfs.c  |   3 +
+ mt7915/init.c     |   3 +
+ mt7915/main.c     |   2 +
+ mt7915/mt7915.h   |   5 +
+ mt7915/regs.h     |   4 +
+ mt7915/spectral.c | 652 ++++++++++++++++++++++++++++++++++++++++++++++
+ mt7915/spectral.h |  67 +++++
+ 10 files changed, 754 insertions(+)
+ create mode 100644 mt7915/spectral.c
+ create mode 100644 mt7915/spectral.h
+
+diff --git a/mt76_connac_mcu.h b/mt76_connac_mcu.h
+index a1737dde..d4efdab5 100644
+--- a/mt76_connac_mcu.h
++++ b/mt76_connac_mcu.h
+@@ -1300,6 +1300,7 @@ enum {
+ 	MCU_EXT_CMD_AT_PROC_MODULE = 0x4b,
+ 	MCU_EXT_CMD_SET_RX_PATH = 0x4e,
+ 	MCU_EXT_CMD_EFUSE_FREE_BLOCK = 0x4f,
++	MCU_EXT_CMD_WIFI_SPECTRUM = 0x56,
+ 	MCU_EXT_CMD_TX_POWER_FEATURE_CTRL = 0x58,
+ 	MCU_EXT_CMD_RXDCOC_CAL = 0x59,
+ 	MCU_EXT_CMD_GET_MIB_INFO = 0x5a,
+diff --git a/mt7915/Kconfig b/mt7915/Kconfig
+index c24be822..dc107a40 100644
+--- a/mt7915/Kconfig
++++ b/mt7915/Kconfig
+@@ -23,3 +23,19 @@ config MT798X_WMAC
+ 	  This adds support for the built-in WMAC on MT7981 and MT7986 SoC device
+ 	  which has the same feature set as a MT7915, but enables 6E
+ 	  support.
++
++config MT7915_SPECTRAL
++	bool "MT7981 spectral capture support"
++	depends on MT798X_WMAC
++	depends on DEBUG_FS
++	help
++	  Say Y to enable access to raw I/Q receive samples via debugfs. They
++	  can be used to look at the spectrum around the current channel or,
++	  together with a scan, on all channels.
++
++	  The control files are similar to the spectral scan support of ath9k,
++	  but this hardware does not do an FFT, userspace has to do that.
++
++	  Each capture stops the reception of frames for about 500 us.
++
++	  If unsure, say N.
+diff --git a/mt7915/Makefile b/mt7915/Makefile
+index 7ea5b05c..6d802d47 100644
+--- a/mt7915/Makefile
++++ b/mt7915/Makefile
+@@ -9,3 +9,4 @@ mt7915e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \
+ mt7915e-$(CONFIG_NL80211_TESTMODE) += testmode.o
+ mt7915e-$(CONFIG_MT798X_WMAC) += soc.o
+ mt7915e-$(CONFIG_DEV_COREDUMP) += coredump.o
++mt7915e-$(CONFIG_MT7915_SPECTRAL) += spectral.o
+diff --git a/mt7915/debugfs.c b/mt7915/debugfs.c
+index 246c245f..e8212b9c 100644
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -7,6 +7,7 @@
+ #include "eeprom.h"
+ #include "mcu.h"
+ #include "mac.h"
++#include "spectral.h"
+ 
+ #define FW_BIN_LOG_MAGIC	0x44e98caf
+ 
+@@ -1304,6 +1305,8 @@ int mt7915_init_debugfs(struct mt7915_phy *phy)
+ 					    mt7915_rdd_monitor);
+ 	}
+ 
++	mt7915_spectral_init(phy, dir);
++
+ 	if (!ext_phy)
+ 		dev->debugfs_dir = dir;
+ 
+diff --git a/mt7915/init.c b/mt7915/init.c
+index b144561a..26e31392 100644
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -11,6 +11,7 @@
+ #include "mcu.h"
+ #include "coredump.h"
+ #include "eeprom.h"
++#include "spectral.h"
+ 
+ static const struct ieee80211_iface_limit if_limits[] = {
+ 	{
+@@ -1374,6 +1375,7 @@ int mt7915_register_device(struct mt7915_dev *dev)
+ 	return 0;
+ 
+ unreg_ext_phy:
++	mt7915_spectral_deinit(dev);
+ 	mt7915_set_hw_init_done(dev, false);
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->reset_work);
+@@ -1395,6 +1397,7 @@ free_phy2:
+ 
+ void mt7915_unregister_device(struct mt7915_dev *dev)
+ {
++	mt7915_spectral_deinit(dev);
+ 	mt7915_set_hw_init_done(dev, false);
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->reset_work);
+diff --git a/mt7915/main.c b/mt7915/main.c
+index c04eca06..c5e1dc16 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -7,6 +7,7 @@
+ #include <linux/module.h>
+ #include "mt7915.h"
+ #include "mcu.h"
++#include "spectral.h"
+ 
+ static bool mt7915_dev_running(struct mt7915_dev *dev)
+ {
+@@ -390,6 +391,7 @@ int mt7915_set_channel(struct mt76_phy *mphy)
+ 
+ 	mt7915_mac_reset_counters(phy);
+ 	phy->noise = 0;
++	mt7915_spectral_set_channel(phy);
+ 
+ out:
+ 	if (!mt76_testmode_enabled(phy->mt76))
+diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
+index 68cdeb9c..b527e791 100644
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -96,6 +96,7 @@ struct mt7915_vif;
+ struct mt7915_sta;
+ struct mt7915_dfs_pulse;
+ struct mt7915_dfs_pattern;
++struct mt7915_spectral;
+ struct sta_phy;
+ 
+ enum mt7915_txq_id {
+@@ -250,6 +251,10 @@ struct mt7915_phy {
+ 	bool sku_limit_en:1;
+ 	bool sku_path_en:1;
+ 
++#ifdef CONFIG_MT7915_SPECTRAL
++	struct mt7915_spectral *spectral;
++#endif
++
+ #ifdef CONFIG_NL80211_TESTMODE
+ 	struct {
+ 		u32 *reg_backup;
+diff --git a/mt7915/regs.h b/mt7915/regs.h
+index dc7bb9a1..b2fcd08c 100644
+--- a/mt7915/regs.h
++++ b/mt7915/regs.h
+@@ -1220,6 +1220,10 @@ enum offs_rev {
+ #define MT_WF_PHY_TPC_CTRL_STAT_MT7916(_phy)	MT_WF_PHY(0xe7a0 + ((_phy) << 20))
+ #define MT_WF_PHY_TPC_POWER			GENMASK(15, 8)
+ 
++/* capture memory and capture engine of MT7981 */
++#define MT_MCU_SYSRAM				0x00400000
++#define MT_RBIST_LAST_ADDR			0x800230b4
++
+ #define MT_MCU_WM_CIRQ_BASE			0x89010000
+ #define MT_MCU_WM_CIRQ(ofs)			(MT_MCU_WM_CIRQ_BASE + (ofs))
+ #define MT_MCU_WM_CIRQ_IRQ_MASK_CLR_ADDR	MT_MCU_WM_CIRQ(0x80)
+diff --git a/mt7915/spectral.c b/mt7915/spectral.c
+new file mode 100644
+index 00000000..d3ff4daf
+--- /dev/null
++++ b/mt7915/spectral.c
+@@ -0,0 +1,652 @@
++// SPDX-License-Identifier: BSD-3-Clause-Clear
++/* Spectral capture for MT7981
++ *
++ * The WM firmware can record a short snapshot of raw receive samples into
++ * 64 KiB of MCU SRAM while the radio stays in normal operation. There is no
++ * FFT in hardware or firmware, so userspace gets I/Q samples and has to
++ * transform them itself.
++ *
++ * The control files are modelled after the ath9k spectral scan interface.
++ */
++
++#include <linux/debugfs.h>
++#include <linux/relay.h>
++#include "mt7915.h"
++#include "mcu.h"
++#include "spectral.h"
++
++#define SPECTRAL_SRAM_SIZE		SZ_64K
++/* 32 bit words between the two halves of a 16 byte capture line */
++#define SPECTRAL_SRAM_HALF		(SPECTRAL_SRAM_SIZE / 2 / sizeof(__le32))
++#define SPECTRAL_SAMPLES_PER_LINE	2
++
++#define SPECTRAL_RELAY_SUBBUFS		16
++#define SPECTRAL_MAX_ANTENNA		2
++#define SPECTRAL_PERIOD_MIN		10	/* ms */
++
++#define SPECTRAL_NODE_TAP		GENMASK(31, 20)
++#define SPECTRAL_NODE_SEL		GENMASK(19, 12)
++
++enum spectral_func {
++	SPECTRAL_FUNC_CAPTURE,
++	SPECTRAL_FUNC_STATUS,
++};
++
++/* enum spectral_mode:
++ *
++ * @SPECTRAL_DISABLED: no captures
++ * @SPECTRAL_BACKGROUND: one capture every spectral_period ms
++ * @SPECTRAL_MANUAL: spectral_count captures for each trigger
++ * @SPECTRAL_CHANSCAN: like manual, but also triggered when changing channels
++ *	during a channel scan
++ */
++enum spectral_mode {
++	SPECTRAL_DISABLED,
++	SPECTRAL_BACKGROUND,
++	SPECTRAL_MANUAL,
++	SPECTRAL_CHANSCAN,
++};
++
++static const char * const spectral_mode_str[] = {
++	[SPECTRAL_DISABLED] = "disable",
++	[SPECTRAL_BACKGROUND] = "background",
++	[SPECTRAL_MANUAL] = "manual",
++	[SPECTRAL_CHANSCAN] = "chanscan",
++};
++
++struct mt7915_spectral {
++	struct mt7915_phy *phy;
++	struct delayed_work work;
++	struct rchan *relay;
++
++	/* everything below is protected by dev->mt76.mutex */
++	enum spectral_mode mode;
++	u16 period;
++	u16 tap;
++	u8 antenna;
++	u8 count;
++	u8 pending;
++	u32 seq;
++
++	__le32 *sram;
++	struct mt7915_spectral_sample *sample;
++};
++
++enum spectral_rate {
++	SPECTRAL_RATE_ADC,	/* fixed, depends on the band */
++	SPECTRAL_RATE_2X,	/* twice the channel width */
++	SPECTRAL_RATE_1X,	/* the channel width, at least 40 MHz */
++};
++
++struct spectral_tap {
++	u16 tap;
++	u8 sel;
++	u8 bits;
++	u8 rate;
++};
++
++/* Tap points which share the same sample layout. Their exact position in the
++ * receive path is not documented, the rates were measured. The firmware also
++ * accepts 0x209 and 0x20a, but does not record anything there.
++ */
++static const struct spectral_tap spectral_taps[] = {
++	{ 0x000, 0x04, 12, SPECTRAL_RATE_ADC },
++	{ 0x002, 0x04, 14, SPECTRAL_RATE_2X },
++	{ 0x003, 0x04, 14, SPECTRAL_RATE_2X },
++	{ 0x104, 0x04, 14, SPECTRAL_RATE_2X },
++	{ 0x105, 0x04, 14, SPECTRAL_RATE_2X },
++	{ 0x106, 0x04, 14, SPECTRAL_RATE_2X },
++	{ 0x107, 0x04, 14, SPECTRAL_RATE_1X },
++	{ 0x108, 0x04, 14, SPECTRAL_RATE_1X },
++};
++
++static const struct spectral_tap *mt7915_spectral_get_tap(u16 tap)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(spectral_taps); i++)
++		if (spectral_taps[i].tap == tap)
++			return &spectral_taps[i];
++
++	return NULL;
++}
++
++/* sample rate in MHz for a channel width in MHz */
++static u16 mt7915_spectral_get_rate(const struct spectral_tap *tap, u8 band_idx,
++				    u16 width)
++{
++	switch (tap->rate) {
++	case SPECTRAL_RATE_ADC:
++		return band_idx == MT_BAND0 ? 160 : 320;
++	case SPECTRAL_RATE_1X:
++		return max_t(u16, width, 40);
++	default:
++		return 2 * width;
++	}
++}
++
++static int
++mt7915_mcu_spectral_capture(struct mt7915_phy *phy, u32 node, u8 antenna,
++			    u8 bw, bool start)
++{
++	struct {
++		__le32 func;
++
++		__le32 trigger;
++		__le32 ring_en;
++		__le32 trigger_event;	/* 0: free run */
++		__le32 node;
++		__le32 len;
++		__le32 stop_cycle;
++		__le32 pkt_detect;
++		__le32 gain;
++		__le32 antenna;
++		__le32 band;
++		__le32 bw;
++		__le32 bit_width;
++		__le32 arch;		/* 0: on-chip memory */
++		__le32 phy_idx;
++		__le32 emi_start;
++		__le32 emi_end;
++		__le32 emi_msb;
++		__le32 source;
++		__le32 rsv[2];
++
++		__le32 dump[12];
++	} __packed req = {
++		.func = cpu_to_le32(SPECTRAL_FUNC_CAPTURE),
++		.trigger = cpu_to_le32(start),
++		.node = cpu_to_le32(node),
++		.len = cpu_to_le32(MT7915_SPECTRAL_MAX_SAMPLES),
++		.stop_cycle = cpu_to_le32(MT7915_SPECTRAL_MAX_SAMPLES),
++		/* The firmware turns packet detection back on after the
++		 * capture. This only restores the original register values if
++		 * packet detection was disabled for the capture.
++		 */
++		.pkt_detect = cpu_to_le32(0),
++		.antenna = cpu_to_le32(antenna),
++		.bw = cpu_to_le32(bw),
++		.phy_idx = cpu_to_le32(phy->mt76->band_idx),
++	};
++
++	BUILD_BUG_ON(sizeof(req) != 0x84);
++
++	/* The firmware never sends the generic ack for this command. Waiting
++	 * for it would end in a full chip reset.
++	 */
++	return mt76_mcu_send_msg(&phy->dev->mt76, MCU_EXT_CMD(WIFI_SPECTRUM),
++				 &req, sizeof(req), false);
++}
++
++/* returns 1 if the capture is done and the SRAM can be read */
++static int mt7915_mcu_spectral_status(struct mt7915_dev *dev)
++{
++	struct {
++		__le32 func;
++		__le32 rsv[32];
++	} __packed req = {
++		.func = cpu_to_le32(SPECTRAL_FUNC_STATUS),
++	};
++	struct {
++		__le32 func;
++		__le32 done;
++	} __packed *res;
++	struct sk_buff *skb;
++	int ret;
++
++	BUILD_BUG_ON(sizeof(req) != 0x84);
++
++	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_EXT_CMD(WIFI_SPECTRUM),
++					&req, sizeof(req), true, &skb);
++	if (ret)
++		return ret;
++
++	res = (void *)skb->data;
++	if (skb->len < sizeof(*res) ||
++	    le32_to_cpu(res->func) != SPECTRAL_FUNC_STATUS)
++		ret = -EINVAL;
++	else
++		ret = !!res->done;
++
++	dev_kfree_skb(skb);
++
++	return ret;
++}
++
++/* Each 16 byte line holds two samples of two antennas. The first 8 bytes of
++ * all lines are in the lower half of the SRAM, the last 8 bytes in the upper
++ * half. Band 0 interleaves the antennas, band 1 keeps them in separate halves.
++ */
++static u32
++mt7915_spectral_get_word(struct mt7915_spectral *spec, u8 slot, u32 idx)
++{
++	u32 line = idx / SPECTRAL_SAMPLES_PER_LINE;
++	u32 sample = idx % SPECTRAL_SAMPLES_PER_LINE;
++	u32 col, half;
++
++	if (spec->phy->mt76->band_idx == MT_BAND0) {
++		col = slot;
++		half = sample;
++	} else {
++		col = sample;
++		half = slot;
++	}
++
++	return le32_to_cpu(spec->sram[half * SPECTRAL_SRAM_HALF + 2 * line + col]);
++}
++
++static void
++mt7915_spectral_report(struct mt7915_spectral *spec, u8 bits, u8 slot,
++		       u32 n_samples)
++{
++	struct mt7915_spectral_sample *sample = spec->sample;
++	size_t len = struct_size(sample, data, n_samples);
++	int i;
++
++	for (i = 0; i < n_samples; i++) {
++		u32 val = mt7915_spectral_get_word(spec, slot, i);
++
++		sample->data[i].i = cpu_to_be16(sign_extend32(val >> 16, bits - 1));
++		sample->data[i].q = cpu_to_be16(sign_extend32(val, bits - 1));
++	}
++
++	sample->length = cpu_to_be16(len - offsetofend(typeof(*sample), length));
++
++	relay_write(spec->relay, sample, len);
++	/* one record per sub-buffer, make it visible to poll() */
++	relay_flush(spec->relay);
++}
++
++static int mt7915_spectral_capture(struct mt7915_spectral *spec)
++{
++	const struct spectral_tap *tap = mt7915_spectral_get_tap(spec->tap);
++	struct mt7915_spectral_sample *sample = spec->sample;
++	struct mt7915_phy *phy = spec->phy;
++	struct mt76_phy *mphy = phy->mt76;
++	struct mt7915_dev *dev = phy->dev;
++	struct cfg80211_chan_def *chandef = &mphy->chandef;
++	u16 chainmask = mt7915_band_chainmask(phy);
++	u32 node, last, n_samples;
++	u8 bw, sel, slot;
++	int i, ret, width;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	/* device is going away */
++	if (!spec->relay)
++		return -ENODEV;
++
++	if (!test_bit(MT76_STATE_RUNNING, &mphy->state) ||
++	    test_bit(MT76_RESET, &mphy->state) ||
++	    test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
++	    mt76_testmode_enabled(mphy) || !chandef->chan)
++		return -EBUSY;
++
++	/* packet detection is off during a capture, do not miss a radar */
++	if ((mphy->radar_enabled && !mphy->offchannel) || dev->rdd2_phy == phy)
++		return -EBUSY;
++
++	bw = mt76_connac_chan_bw(chandef);
++	if (bw > CMD_CBW_160MHZ)
++		return -EOPNOTSUPP;
++
++	if (!(chainmask & BIT(spec->antenna)))
++		return -EINVAL;
++
++	/* The default selection covers antennas 0 and 1, the third antenna of
++	 * band 1 is part of the next one.
++	 */
++	sel = tap->sel;
++	if (spec->antenna == 2)
++		sel += 3;
++
++	node = FIELD_PREP(SPECTRAL_NODE_TAP, tap->tap) |
++	       FIELD_PREP(SPECTRAL_NODE_SEL, sel);
++
++	sample->timestamp = cpu_to_be64(ktime_get_boottime_ns());
++	ret = mt7915_mcu_spectral_capture(phy, node, spec->antenna, bw, true);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 10; i++) {
++		ret = mt7915_mcu_spectral_status(dev);
++		if (ret)
++			break;
++
++		usleep_range(500, 1000);
++	}
++
++	if (ret <= 0) {
++		/* stop the engine, it still owns the SRAM */
++		mt7915_mcu_spectral_capture(phy, node, spec->antenna, bw, false);
++		return ret ? ret : -ETIMEDOUT;
++	}
++
++	/* offset of the last line, in units of 4 bytes */
++	last = mt76_rr(dev, MT_RBIST_LAST_ADDR);
++	n_samples = (last / 4 + 1) * SPECTRAL_SAMPLES_PER_LINE;
++	if (!last || n_samples > MT7915_SPECTRAL_MAX_SAMPLES) {
++		dev_err(dev->mt76.dev, "invalid spectral capture end 0x%x\n",
++			last);
++		return -EIO;
++	}
++
++	mt7915_memcpy_fromio(dev, spec->sram, MT_MCU_SYSRAM,
++			     SPECTRAL_SRAM_SIZE);
++
++	sample->type = MT7915_SPECTRAL_SAMPLE_IQ;
++	width = cfg80211_chandef_get_width(chandef);
++	sample->chan_width_mhz = width;
++	sample->freq = cpu_to_be16(chandef->chan->center_freq);
++	sample->freq1 = cpu_to_be16(chandef->center_freq1);
++	sample->band_idx = mphy->band_idx;
++	sample->bits = tap->bits;
++	sample->noise = mphy->chan_state ? mphy->chan_state->noise : 0;
++	sample->tap = cpu_to_be16(tap->tap);
++	sample->rate = cpu_to_be16(mt7915_spectral_get_rate(tap, mphy->band_idx,
++							    width));
++	sample->seq = cpu_to_be32(spec->seq++);
++
++	for (slot = 0; slot < 2; slot++) {
++		sample->antenna = (spec->antenna & ~1) + slot;
++		if (!(chainmask & BIT(sample->antenna)))
++			continue;
++
++		mt7915_spectral_report(spec, tap->bits, slot, n_samples);
++	}
++
++	return 0;
++}
++
++static void mt7915_spectral_work(struct work_struct *work)
++{
++	struct mt7915_spectral *spec = container_of(to_delayed_work(work),
++						    struct mt7915_spectral,
++						    work);
++	struct mt7915_phy *phy = spec->phy;
++	struct mt7915_dev *dev = phy->dev;
++	int ret;
++
++	mutex_lock(&dev->mt76.mutex);
++
++	if (spec->mode == SPECTRAL_CHANSCAN) {
++		if (!spec->pending ||
++		    !test_bit(MT76_SCANNING, &phy->mt76->state))
++			goto out;
++	} else if (spec->mode != SPECTRAL_BACKGROUND) {
++		goto out;
++	}
++
++	ret = mt7915_spectral_capture(spec);
++	if (ret && ret != -EBUSY) {
++		/* do not run into the same firmware error over and over */
++		dev_err(dev->mt76.dev, "spectral capture failed: %d\n", ret);
++		spec->mode = SPECTRAL_DISABLED;
++		goto out;
++	}
++
++	if (spec->mode == SPECTRAL_BACKGROUND)
++		schedule_delayed_work(&spec->work,
++				      msecs_to_jiffies(spec->period));
++	else if (--spec->pending)
++		schedule_delayed_work(&spec->work, 0);
++
++out:
++	mutex_unlock(&dev->mt76.mutex);
++}
++
++void mt7915_spectral_set_channel(struct mt7915_phy *phy)
++{
++	struct mt7915_spectral *spec = phy->spectral;
++
++	lockdep_assert_held(&phy->dev->mt76.mutex);
++
++	if (!spec || spec->mode != SPECTRAL_CHANSCAN ||
++	    !test_bit(MT76_SCANNING, &phy->mt76->state))
++		return;
++
++	spec->pending = spec->count;
++	schedule_delayed_work(&spec->work, 0);
++}
++
++static int mt7915_spectral_trigger(struct mt7915_spectral *spec)
++{
++	struct mt7915_dev *dev = spec->phy->dev;
++	int i, count, ret = 0;
++
++	mutex_lock(&dev->mt76.mutex);
++	count = spec->count;
++	mutex_unlock(&dev->mt76.mutex);
++
++	for (i = 0; i < count && !ret; i++) {
++		if (signal_pending(current))
++			return -EINTR;
++
++		/* do not block channel changes for the whole series */
++		mutex_lock(&dev->mt76.mutex);
++		if (spec->mode == SPECTRAL_DISABLED)
++			ret = -EINVAL;
++		else
++			ret = mt7915_spectral_capture(spec);
++		mutex_unlock(&dev->mt76.mutex);
++	}
++
++	return ret;
++}
++
++static ssize_t
++mt7915_spectral_ctl_read(struct file *file, char __user *user_buf,
++			 size_t count, loff_t *ppos)
++{
++	struct mt7915_spectral *spec = file->private_data;
++	char buf[16];
++	int len;
++
++	len = scnprintf(buf, sizeof(buf), "%s\n",
++			spectral_mode_str[READ_ONCE(spec->mode)]);
++
++	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
++}
++
++static ssize_t
++mt7915_spectral_ctl_write(struct file *file, const char __user *user_buf,
++			  size_t count, loff_t *ppos)
++{
++	struct mt7915_spectral *spec = file->private_data;
++	struct mt7915_dev *dev = spec->phy->dev;
++	char buf[16];
++	int mode, ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++
++	buf[count] = '\0';
++
++	if (sysfs_streq(buf, "trigger")) {
++		ret = mt7915_spectral_trigger(spec);
++		return ret ? ret : count;
++	}
++
++	mode = sysfs_match_string(spectral_mode_str, buf);
++	if (mode < 0)
++		return mode;
++
++	mutex_lock(&dev->mt76.mutex);
++	spec->mode = mode;
++	spec->pending = 0;
++	if (mode == SPECTRAL_BACKGROUND)
++		schedule_delayed_work(&spec->work, 0);
++	mutex_unlock(&dev->mt76.mutex);
++
++	return count;
++}
++
++static const struct file_operations mt7915_spectral_ctl_ops = {
++	.read = mt7915_spectral_ctl_read,
++	.write = mt7915_spectral_ctl_write,
++	.open = simple_open,
++	.owner = THIS_MODULE,
++	.llseek = default_llseek,
++};
++
++#define SPECTRAL_ATTR(_name, _fmt, _valid)				\
++static int mt7915_spectral_##_name##_get(void *data, u64 *val)		\
++{									\
++	struct mt7915_spectral *spec = data;				\
++									\
++	*val = READ_ONCE(spec->_name);					\
++									\
++	return 0;							\
++}									\
++									\
++static int mt7915_spectral_##_name##_set(void *data, u64 val)		\
++{									\
++	struct mt7915_spectral *spec = data;				\
++	struct mt7915_dev *dev = spec->phy->dev;			\
++									\
++	if (!(_valid))							\
++		return -EINVAL;						\
++									\
++	mutex_lock(&dev->mt76.mutex);					\
++	spec->_name = val;						\
++	mutex_unlock(&dev->mt76.mutex);					\
++									\
++	return 0;							\
++}									\
++									\
++DEFINE_DEBUGFS_ATTRIBUTE(fops_spectral_##_name,				\
++			 mt7915_spectral_##_name##_get,			\
++			 mt7915_spectral_##_name##_set, _fmt)
++
++SPECTRAL_ATTR(count, "%llu\n", val >= 1 && val <= U8_MAX);
++SPECTRAL_ATTR(period, "%llu\n", val >= SPECTRAL_PERIOD_MIN && val <= U16_MAX);
++SPECTRAL_ATTR(tap, "0x%03llx\n", val <= U16_MAX && mt7915_spectral_get_tap(val));
++SPECTRAL_ATTR(antenna, "%llu\n",
++	      val <= SPECTRAL_MAX_ANTENNA &&
++	      (mt7915_band_chainmask(spec->phy) & BIT(val)));
++
++static struct dentry *
++mt7915_spectral_create_buf_file(const char *filename, struct dentry *parent,
++				umode_t mode, struct rchan_buf *buf,
++				int *is_global)
++{
++	struct dentry *f;
++
++	f = debugfs_create_file(filename, mode, parent, buf,
++				&relay_file_operations);
++	if (IS_ERR(f))
++		return NULL;
++
++	*is_global = 1;
++
++	return f;
++}
++
++static int mt7915_spectral_remove_buf_file(struct dentry *f)
++{
++	debugfs_remove(f);
++
++	return 0;
++}
++
++static const struct rchan_callbacks mt7915_spectral_relay_cb = {
++	.create_buf_file = mt7915_spectral_create_buf_file,
++	.remove_buf_file = mt7915_spectral_remove_buf_file,
++};
++
++void mt7915_spectral_init(struct mt7915_phy *phy, struct dentry *dir)
++{
++	struct mt7915_dev *dev = phy->dev;
++	struct mt7915_spectral *spec;
++	size_t len;
++
++	if (!is_mt7981(&dev->mt76))
++		return;
++
++	len = struct_size(spec->sample, data, MT7915_SPECTRAL_MAX_SAMPLES);
++	/* the length field has to cover a full record */
++	BUILD_BUG_ON(sizeof(*spec->sample) + MT7915_SPECTRAL_MAX_SAMPLES *
++		     sizeof(struct mt7915_spectral_iq) > U16_MAX);
++
++	spec = devm_kzalloc(dev->mt76.dev, sizeof(*spec), GFP_KERNEL);
++	if (!spec)
++		return;
++
++	spec->sram = kvmalloc(SPECTRAL_SRAM_SIZE, GFP_KERNEL);
++	spec->sample = kvzalloc(len, GFP_KERNEL);
++	if (!spec->sram || !spec->sample)
++		goto free;
++
++	spec->relay = relay_open("spectral_scan", dir, len,
++				 SPECTRAL_RELAY_SUBBUFS,
++				 &mt7915_spectral_relay_cb, NULL);
++	if (!spec->relay)
++		goto free;
++
++	spec->phy = phy;
++	spec->count = 1;
++	spec->period = 100;
++	spec->tap = 0x104;
++	INIT_DELAYED_WORK(&spec->work, mt7915_spectral_work);
++
++	mutex_lock(&dev->mt76.mutex);
++	phy->spectral = spec;
++	mutex_unlock(&dev->mt76.mutex);
++
++	debugfs_create_file("spectral_scan_ctl", 0600, dir, spec,
++			    &mt7915_spectral_ctl_ops);
++	debugfs_create_file("spectral_count", 0600, dir, spec,
++			    &fops_spectral_count);
++	debugfs_create_file("spectral_period", 0600, dir, spec,
++			    &fops_spectral_period);
++	debugfs_create_file("spectral_tap", 0600, dir, spec,
++			    &fops_spectral_tap);
++	debugfs_create_file("spectral_antenna", 0600, dir, spec,
++			    &fops_spectral_antenna);
++
++	return;
++
++free:
++	kvfree(spec->sample);
++	kvfree(spec->sram);
++}
++
++static void mt7915_spectral_deinit_phy(struct mt7915_phy *phy)
++{
++	struct mt7915_spectral *spec;
++	struct mt7915_dev *dev;
++	struct rchan *relay;
++
++	if (!phy || !phy->spectral)
++		return;
++
++	dev = phy->dev;
++	spec = phy->spectral;
++
++	mutex_lock(&dev->mt76.mutex);
++	phy->spectral = NULL;
++	spec->mode = SPECTRAL_DISABLED;
++	relay = spec->relay;
++	spec->relay = NULL;
++	mutex_unlock(&dev->mt76.mutex);
++
++	/* The control files still exist, do not let them queue it again. A
++	 * capture fails without a relay, so nothing uses the buffers any more.
++	 */
++	disable_delayed_work_sync(&spec->work);
++	relay_close(relay);
++	kvfree(spec->sample);
++	kvfree(spec->sram);
++}
++
++/* Has to run before the wiphy is unregistered, this removes the debugfs
++ * directory with the relay file.
++ */
++void mt7915_spectral_deinit(struct mt7915_dev *dev)
++{
++	mt7915_spectral_deinit_phy(mt7915_ext_phy(dev));
++	mt7915_spectral_deinit_phy(&dev->phy);
++}
+diff --git a/mt7915/spectral.h b/mt7915/spectral.h
+new file mode 100644
+index 00000000..f5455550
+--- /dev/null
++++ b/mt7915/spectral.h
+@@ -0,0 +1,67 @@
++/* SPDX-License-Identifier: BSD-3-Clause-Clear */
++/* Spectral capture for MT7981 */
++
++#ifndef __MT7915_SPECTRAL_H
++#define __MT7915_SPECTRAL_H
++
++#include <linux/types.h>
++
++struct mt7915_dev;
++struct mt7915_phy;
++struct dentry;
++
++/* Sample format given to userspace via the spectral_scan0 relay file.
++ *
++ * It follows the TLV scheme of ath/spectral_common.h, so parsers can skip
++ * types they do not know. The type does not collide with enum
++ * ath_fft_sample_type.
++ */
++#define MT7915_SPECTRAL_SAMPLE_IQ	0x80
++
++/* samples per antenna and capture */
++#define MT7915_SPECTRAL_MAX_SAMPLES	8192
++
++struct mt7915_spectral_iq {
++	__be16 i;
++	__be16 q;
++} __packed;
++
++struct mt7915_spectral_sample {
++	u8 type;		/* MT7915_SPECTRAL_SAMPLE_IQ */
++	__be16 length;		/* bytes following this field */
++
++	u8 chan_width_mhz;
++	__be16 freq;		/* center of the primary channel, MHz */
++	__be16 freq1;		/* center of the whole channel, MHz */
++	u8 band_idx;
++	u8 antenna;
++	u8 bits;		/* width of i and q before sign extension */
++	s8 noise;		/* dBm, 0 if not known */
++	__be16 tap;		/* tap point in the receive path */
++	__be16 rate;		/* sample rate, MHz */
++	__be32 seq;		/* same value for all antennas of one capture */
++	__be64 timestamp;	/* CLOCK_BOOTTIME, ns */
++
++	struct mt7915_spectral_iq data[];
++} __packed;
++
++#ifdef CONFIG_MT7915_SPECTRAL
++void mt7915_spectral_init(struct mt7915_phy *phy, struct dentry *dir);
++void mt7915_spectral_deinit(struct mt7915_dev *dev);
++void mt7915_spectral_set_channel(struct mt7915_phy *phy);
++#else
++static inline void
++mt7915_spectral_init(struct mt7915_phy *phy, struct dentry *dir)
++{
++}
++
++static inline void mt7915_spectral_deinit(struct mt7915_dev *dev)
++{
++}
++
++static inline void mt7915_spectral_set_channel(struct mt7915_phy *phy)
++{
++}
++#endif
++
++#endif
